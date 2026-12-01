@@ -1,6 +1,47 @@
-// Emberwood — canvas rendering: world, entities, night lighting, HUD, screens.
-import { CAMPFIRE, COSTS, CYCLE, DAY_SECONDS, PLAYER, VIEW, WOLF, WORLD } from './config.js';
-import { cycleTime, dayProgress, isNight, nightProgress, objectiveText, SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WIN } from './world.js';
+// Emberwood — canvas rendering: the forest, its creatures and structures,
+// night lighting with lantern and firelight, the HUD, and the title and
+// end screens. All art is drawn in code; nothing is loaded from the network.
+import { VIEW, WORLD, DAY_SECONDS, CYCLE, PLAYER, CAMPFIRE } from './config.js';
+import { SCREEN_TITLE, SCREEN_PLAY, SCREEN_OVER, SCREEN_WIN, isNight } from './world.js';
+
+let lightCanvas = null;
+
+function getLightCanvas() {
+  if (!lightCanvas && typeof document !== 'undefined') {
+    lightCanvas = document.createElement('canvas');
+    lightCanvas.width = VIEW.width;
+    lightCanvas.height = VIEW.height;
+  }
+  return lightCanvas;
+}
+
+// The camera follows the player, clamped to the forest edge — the same
+// framing the mouse controls use to turn a click into a world point.
+function cameraFor(world) {
+  const p = world.player;
+  let x = Math.max(0, Math.min(WORLD.width - VIEW.width, p.x - VIEW.width / 2));
+  let y = Math.max(0, Math.min(WORLD.height - VIEW.height, p.y - VIEW.height / 2));
+  if (world.shake > 0) {
+    x += (Math.random() - 0.5) * world.shake;
+    y += (Math.random() - 0.5) * world.shake;
+  }
+  return { x, y };
+}
+
+// 0 in full daylight, rising to 0.55 in the deep night, with dawn and dusk
+// ramping across ten seconds either side of the change.
+function nightDepth(world) {
+  const ct = world.time % CYCLE;
+  if (ct < DAY_SECONDS - 10) return 0;
+  if (ct < DAY_SECONDS) return ((ct - (DAY_SECONDS - 10)) / 10) * 0.55;
+  if (ct < CYCLE - 10) return 0.55;
+  return ((CYCLE - ct) / 10) * 0.55;
+}
+
+function isDuskOrDawn(world) {
+  const ct = world.time % CYCLE;
+  return (ct >= DAY_SECONDS - 10 && ct < DAY_SECONDS) || ct >= CYCLE - 10;
+}
 
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();
@@ -12,822 +53,688 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-function bar(ctx, x, y, w, h, frac, fill, label, text) {
-  ctx.fillStyle = 'rgba(0,0,0,0.55)';
-  roundRect(ctx, x - 2, y - 2, w + 4, h + 4, 6);
-  ctx.fill();
-  ctx.fillStyle = '#2a2118';
-  roundRect(ctx, x, y, w, h, 4);
-  ctx.fill();
-  ctx.fillStyle = fill;
-  if (frac > 0) {
-    roundRect(ctx, x, y, Math.max(6, w * Math.max(0, Math.min(1, frac))), h, 4);
-    ctx.fill();
-  }
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 12px system-ui, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(label, x + 6, y + h / 2 + 0.5);
-  if (text) {
-    ctx.textAlign = 'right';
-    ctx.fillText(text, x + w - 6, y + h / 2 + 0.5);
-  }
+function ellipse(ctx, x, y, rx, ry) {
+  ctx.beginPath();
+  ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2);
 }
 
-function drawTree(ctx, n, t) {
-  const sway = Math.sin(t * 0.9 + n.sway) * 2;
-  const s = n.size || 1;
-  ctx.save();
-  ctx.translate(n.x, n.y);
-  ctx.scale(s, s);
-  ctx.fillStyle = '#5d3f24';
-  ctx.fillRect(-4, -6, 8, 22);
-  if (n.variant === 1) {
-    // Pine: stacked triangles, darker green.
-    ctx.fillStyle = n.hp <= 0 ? '#8a7a5a' : '#256b2e';
-    for (let i = 0; i < 3; i += 1) {
-      const w = 26 - i * 7;
-      const y = -6 - i * 16;
-      ctx.beginPath();
-      ctx.moveTo(-w, y);
-      ctx.lineTo(0, y - 22);
-      ctx.lineTo(w, y);
-      ctx.closePath();
-      ctx.fill();
-    }
-  } else {
-    // Oak (variant 0) or autumn tree (variant 2): round canopy.
-    ctx.fillStyle = n.hp <= 0 ? '#8a7a5a' : (n.variant === 2 ? '#b5722e' : '#2f7a33');
-    ctx.beginPath();
-    ctx.arc(sway, -26, 22, 0, Math.PI * 2);
-    ctx.arc(-12 + sway, -12, 15, 0, Math.PI * 2);
-    ctx.arc(13 + sway, -12, 15, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = n.variant === 2 ? 'rgba(255,220,120,0.25)' : 'rgba(255,255,255,0.12)';
-    ctx.beginPath();
-    ctx.arc(-8 + sway, -32, 8, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  // Axe-hit flash: a white blink on the canopy the instant a chop lands.
-  if (n.flash > 0) {
-    ctx.globalAlpha = Math.min(0.7, n.flash * 4);
-    ctx.fillStyle = '#fff';
-    ctx.beginPath();
-    ctx.arc(sway, -22, 24, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-  }
-  ctx.restore();
-  if (n.hp > 0 && n.hp < n.maxHp) {
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 12px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(`${n.hp}/3`, n.x, n.y - 52 * s);
-  }
-}
-
-function drawRock(ctx, n) {
-  const s = n.size || 1;
-  ctx.save();
-  ctx.translate(n.x, n.y);
-  ctx.scale(s, s);
-  ctx.rotate((n.variant || 0) * 0.5 - 0.5);
-  ctx.fillStyle = '#8d8d94';
-  ctx.beginPath();
-  ctx.moveTo(-20, 8);
-  ctx.lineTo(-12, -14);
-  ctx.lineTo(6, -18);
-  ctx.lineTo(20, 4);
-  ctx.lineTo(10, 12);
-  ctx.lineTo(-14, 12);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#a9a9b0';
-  ctx.beginPath();
-  ctx.moveTo(-12, -14);
-  ctx.lineTo(6, -18);
-  ctx.lineTo(2, -4);
-  ctx.lineTo(-8, -4);
-  ctx.closePath();
-  ctx.fill();
-  if (n.flash > 0) {
-    ctx.globalAlpha = Math.min(0.7, n.flash * 4);
-    ctx.fillStyle = '#fff';
-    ctx.beginPath();
-    ctx.arc(0, -4, 18, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-  }
-  ctx.restore();
-  if (n.hp > 0 && n.hp < n.maxHp) {
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 12px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(`${n.hp}/3`, n.x, n.y - 26 * s);
-  }
-}
-
-function drawBush(ctx, n, t) {
-  const sway = Math.sin(t * 1.2 + n.sway) * 1.5;
-  ctx.fillStyle = '#2e6b2f';
-  ctx.beginPath();
-  ctx.arc(n.x - 10 + sway, n.y, 13, 0, Math.PI * 2);
-  ctx.arc(n.x + 10 + sway, n.y, 13, 0, Math.PI * 2);
-  ctx.arc(n.x + sway, n.y - 9, 14, 0, Math.PI * 2);
-  ctx.fill();
-  if (n.hp > 0) {
-    ctx.fillStyle = '#e05252';
-    for (const [dx, dy] of [[-8, -4], [6, -8], [10, 2], [-2, 4]]) {
-      ctx.beginPath();
-      ctx.arc(n.x + dx + sway, n.y + dy, 3.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-  if (n.flash > 0) {
-    ctx.globalAlpha = Math.min(0.7, n.flash * 4);
-    ctx.fillStyle = '#fff';
-    ctx.beginPath();
-    ctx.arc(n.x, n.y - 4, 16, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-  }
-}
-
-function drawHerb(ctx, n, t) {
-  const sway = Math.sin(t * 1.4 + n.sway) * 2;
-  ctx.strokeStyle = '#3f8f43';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(n.x, n.y);
-  ctx.lineTo(n.x + sway, n.y - 16);
-  ctx.stroke();
-  if (n.hp > 0) {
-    ctx.fillStyle = '#c98bf0';
-    for (const a of [0, 1.26, 2.51, 3.77, 5.03]) {
-      ctx.beginPath();
-      ctx.arc(n.x + sway + Math.cos(a) * 5, n.y - 18 + Math.sin(a) * 5, 3, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.fillStyle = '#ffd97a';
-    ctx.beginPath();
-    ctx.arc(n.x + sway, n.y - 18, 3, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  if (n.flash > 0) {
-    ctx.globalAlpha = Math.min(0.7, n.flash * 4);
-    ctx.fillStyle = '#fff';
-    ctx.beginPath();
-    ctx.arc(n.x, n.y - 12, 10, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-  }
-}
-
-function drawFlame(ctx, x, y, t, scale) {
-  const f = 1 + Math.sin(t * 9 + x) * 0.12;
-  ctx.fillStyle = '#ff7b2f';
-  ctx.beginPath();
-  ctx.moveTo(x - 13 * scale * f, y);
-  ctx.quadraticCurveTo(x - 10 * scale, y - 26 * scale * f, x, y - 34 * scale * f);
-  ctx.quadraticCurveTo(x + 10 * scale, y - 26 * scale * f, x + 13 * scale * f, y);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#ffd97a';
-  ctx.beginPath();
-  ctx.moveTo(x - 7 * scale, y);
-  ctx.quadraticCurveTo(x - 5 * scale, y - 14 * scale * f, x, y - 20 * scale * f);
-  ctx.quadraticCurveTo(x + 5 * scale, y - 14 * scale * f, x + 7 * scale, y);
-  ctx.closePath();
-  ctx.fill();
-}
-
-function drawStructure(ctx, s, t) {
-  if (s.kind === 'campfire') {
-    ctx.fillStyle = '#6e6e76';
-    for (let i = 0; i < 6; i += 1) {
-      const a = (i / 6) * Math.PI * 2;
-      ctx.beginPath();
-      ctx.arc(s.x + Math.cos(a) * 16, s.y + Math.sin(a) * 10, 5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.fillStyle = '#4a3220';
-    ctx.fillRect(s.x - 14, s.y - 2, 28, 5);
-    ctx.fillRect(s.x - 14, s.y + 2, 28, 5);
-    if (s.lit) {
-      drawFlame(ctx, s.x, s.y - 4, t, 1);
-      // Fuel bar: how much light is left before the fire needs wood.
-      const frac = Math.max(0, Math.min(1, (s.fuel || 0) / CAMPFIRE.fuelMax));
-      ctx.fillStyle = 'rgba(0,0,0,0.55)';
-      ctx.fillRect(s.x - 18, s.y - 52, 36, 6);
-      ctx.fillStyle = frac < 0.2 ? '#ff5b4d' : '#ffb347';
-      ctx.fillRect(s.x - 17, s.y - 51, 34 * frac, 4);
-    } else {
-      // Burnt-out fire: cold logs, a wisp of smoke, no light.
-      ctx.fillStyle = '#3a3a40';
-      ctx.beginPath();
-      ctx.arc(s.x, s.y - 6, 5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#ffb347';
-      ctx.font = 'bold 11px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('OUT — press E (1 wood)', s.x, s.y - 44);
-    }
-  } else if (s.kind === 'shelter') {
-    ctx.fillStyle = '#8a6b42';
-    ctx.beginPath();
-    ctx.moveTo(s.x - 34, s.y + 16);
-    ctx.lineTo(s.x, s.y - 30);
-    ctx.lineTo(s.x + 34, s.y + 16);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#6b4f2e';
-    ctx.beginPath();
-    ctx.moveTo(s.x - 34, s.y + 16);
-    ctx.lineTo(s.x, s.y - 30);
-    ctx.lineTo(s.x, s.y + 16);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#2b1d10';
-    ctx.beginPath();
-    ctx.moveTo(s.x - 10, s.y + 16);
-    ctx.lineTo(s.x, s.y - 6);
-    ctx.lineTo(s.x + 10, s.y + 16);
-    ctx.closePath();
-    ctx.fill();
-  } else if (s.kind === 'pyre') {
-    ctx.fillStyle = '#6e6e76';
-    for (let i = 0; i < 8; i += 1) {
-      const a = (i / 8) * Math.PI * 2;
-      ctx.beginPath();
-      ctx.arc(s.x + Math.cos(a) * 22, s.y + Math.sin(a) * 13, 6, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.fillStyle = '#5d3f24';
-    ctx.fillRect(s.x - 16, s.y - 26, 32, 26);
-    drawFlame(ctx, s.x, s.y - 24, t, 1.7);
-  }
-}
-
-function drawPlayer(ctx, p, t) {
-  const bob = p.moving ? Math.sin(t * 12) * 2 : 0;
-  ctx.save();
-  ctx.translate(p.x, p.y + bob);
-  if (p.hurtFlash > 0) ctx.globalAlpha = 0.6 + 0.4 * Math.sin(t * 40);
-  // Shadow.
-  ctx.fillStyle = 'rgba(0,0,0,0.25)';
-  ctx.beginPath();
-  ctx.ellipse(0, 12, 14, 5, 0, 0, Math.PI * 2);
-  ctx.fill();
-  // Body (green tunic).
-  ctx.fillStyle = '#3e7d44';
-  ctx.beginPath();
-  ctx.arc(0, 0, PLAYER.radius, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#2c5a30';
-  ctx.beginPath();
-  ctx.arc(0, 2, PLAYER.radius - 4, 0, Math.PI);
-  ctx.fill();
-  // Head.
-  ctx.fillStyle = '#f2c89b';
-  ctx.beginPath();
-  ctx.arc(0, -4, 9, 0, Math.PI * 2);
-  ctx.fill();
-  // Hood.
-  ctx.fillStyle = '#2c5a30';
-  ctx.beginPath();
-  ctx.arc(0, -6, 9.5, Math.PI, 0);
-  ctx.fill();
-  // Axe in hand, pointing where the player faces.
-  const ax = Math.cos(p.face) * 18;
-  const ay = Math.sin(p.face) * 18;
-  ctx.strokeStyle = '#6e4a1f';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(ax * 0.4, ay * 0.4);
-  ctx.lineTo(ax, ay);
-  ctx.stroke();
-  ctx.fillStyle = '#c8c8ce';
-  ctx.beginPath();
-  ctx.arc(ax, ay, 6, 0, Math.PI * 2);
-  ctx.fill();
-  // Swing arc.
-  if (p.swing > 0) {
-    const frac = 1 - p.swing / 0.45;
-    ctx.strokeStyle = 'rgba(255,255,255,0.8)';
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    ctx.arc(0, 0, 34, p.face - 1.1 + frac * 1.6, p.face - 0.4 + frac * 1.6);
-    ctx.stroke();
-  }
-  ctx.restore();
-}
-
-function drawWolf(ctx, w, t) {
-  const bob = Math.sin(t * 10 + w.phase) * 1.5;
-  ctx.save();
-  ctx.translate(w.x, w.y + bob);
-  ctx.fillStyle = 'rgba(0,0,0,0.25)';
-  ctx.beginPath();
-  ctx.ellipse(0, 10, 17, 6, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.rotate(w.face || 0);
-  // Bigger, darker silhouette than the wanderer, with a shaggy back ridge.
-  ctx.fillStyle = '#565660';
-  ctx.beginPath();
-  ctx.ellipse(0, 0, 24, 13, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#6f6f78';
-  ctx.beginPath();
-  ctx.ellipse(-4, -6, 14, 7, 0, 0, Math.PI * 2);
-  ctx.fill();
-  // Ears.
-  ctx.fillStyle = '#565660';
-  ctx.beginPath();
-  ctx.moveTo(14, -8);
-  ctx.lineTo(21, -17);
-  ctx.lineTo(24, -5);
-  ctx.closePath();
-  ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(14, 8);
-  ctx.lineTo(21, 17);
-  ctx.lineTo(24, 5);
-  ctx.closePath();
-  ctx.fill();
-  // Snout.
-  ctx.fillStyle = '#45454e';
-  ctx.beginPath();
-  ctx.ellipse(24, 0, 8, 6, 0, 0, Math.PI * 2);
-  ctx.fill();
-  // Glowing eyes — the thing you see first in the dark.
-  ctx.save();
-  ctx.shadowColor = '#ff3b30';
-  ctx.shadowBlur = 9;
-  ctx.fillStyle = '#ff5b4d';
-  ctx.beginPath();
-  ctx.arc(14, -5, 2.8, 0, Math.PI * 2);
-  ctx.arc(14, 5, 2.8, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-  // Tail.
-  ctx.strokeStyle = '#565660';
-  ctx.lineWidth = 6;
-  ctx.beginPath();
-  ctx.moveTo(-22, 0);
-  ctx.quadraticCurveTo(-32, -7 + Math.sin(t * 6 + w.phase) * 4, -35, -14);
-  ctx.stroke();
-  // Axe-hit flash.
-  if (w.flash > 0) {
-    ctx.globalAlpha = Math.min(0.7, w.flash * 4);
-    ctx.fillStyle = '#fff';
-    ctx.beginPath();
-    ctx.ellipse(0, 0, 24, 13, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-  }
-  ctx.restore();
-  // HP bar.
-  if (w.hp < WOLF.hp) {
-    ctx.fillStyle = 'rgba(0,0,0,0.5)';
-    ctx.fillRect(w.x - 16, w.y - 32, 32, 5);
-    ctx.fillStyle = '#e05252';
-    ctx.fillRect(w.x - 16, w.y - 32, 32 * (w.hp / WOLF.hp), 5);
-  }
-}
-
-function drawWorld(ctx, world, cam, t) {
-  const night = isNight(world);
-  const dayFrac = night ? 1 : dayProgress(world);
-  // Ground: grass with patch variation.
-  const g = ctx.createLinearGradient(0, 0, 0, WORLD.height);
-  if (night) { g.addColorStop(0, '#1d3320'); g.addColorStop(1, '#16261a'); }
-  else if (dayFrac > 0.85) { g.addColorStop(0, '#7fae56'); g.addColorStop(1, '#6b9a48'); }
-  else { g.addColorStop(0, '#8fbf62'); g.addColorStop(1, '#79a94f'); }
-  ctx.fillStyle = g;
-  ctx.fillRect(cam.x, cam.y, VIEW.width, VIEW.height);
-  // Dawn and dusk tint the whole world warm for a few seconds at each edge.
-  if (!night) {
-    const df = dayProgress(world);
-    if (df > 0.82) {
-      ctx.fillStyle = `rgba(255,110,40,${((df - 0.82) / 0.18) * 0.18})`;
-      ctx.fillRect(cam.x, cam.y, VIEW.width, VIEW.height);
-    } else if (df < 0.08) {
-      ctx.fillStyle = `rgba(255,170,120,${((0.08 - df) / 0.08) * 0.12})`;
-      ctx.fillRect(cam.x, cam.y, VIEW.width, VIEW.height);
-    }
-  }
-  // Grass tufts (deterministic pseudo-random from position).
-  ctx.fillStyle = night ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.06)';
-  for (let gx = Math.floor(cam.x / 90) * 90; gx < cam.x + VIEW.width; gx += 90) {
-    for (let gy = Math.floor(cam.y / 90) * 90; gy < cam.y + VIEW.height; gy += 90) {
-      const h = ((gx * 31 + gy * 17) % 97) / 97;
-      if (h < 0.4) {
-        ctx.beginPath();
-        ctx.arc(gx + 30 + h * 40, gy + 25 + h * 30, 14, 0, Math.PI * 2);
-        ctx.fill();
+function drawGround(ctx, cam, world, t) {
+  ctx.fillStyle = '#4d7a3d';
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  const tile = 160;
+  const x0 = Math.floor(cam.x / tile) * tile;
+  const y0 = Math.floor(cam.y / tile) * tile;
+  for (let tx = x0; tx < cam.x + VIEW.width + tile; tx += tile) {
+    for (let ty = y0; ty < cam.y + VIEW.height + tile; ty += tile) {
+      const h = Math.abs(Math.sin(tx * 12.9898 + ty * 78.233) * 43758.5453) % 1;
+      if (h > 0.45) {
+        ctx.fillStyle = h > 0.75 ? 'rgba(0,0,0,0.06)' : 'rgba(255,255,255,0.045)';
+        ctx.fillRect(tx - cam.x, ty - cam.y, tile, tile);
       }
     }
   }
-  // Pond.
-  ctx.fillStyle = night ? '#16324a' : '#4a90c2';
-  ctx.beginPath();
-  ctx.ellipse(world.pond.x, world.pond.y, world.pond.rx, world.pond.ry, 0, 0, Math.PI * 2);
+  for (const d of world.decor) {
+    const sx = d.x - cam.x;
+    const sy = d.y - cam.y;
+    if (sx < -20 || sx > VIEW.width + 20 || sy < -20 || sy > VIEW.height + 20) continue;
+    if (d.kind === 'tuft') {
+      ctx.strokeStyle = 'rgba(30,70,25,0.7)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(sx - 4, sy);
+      ctx.lineTo(sx - 6, sy - 8 - (d.seed * 4));
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx, sy - 10 - (d.seed * 4));
+      ctx.moveTo(sx + 4, sy);
+      ctx.lineTo(sx + 6, sy - 8 - (d.seed * 4));
+      ctx.stroke();
+    } else {
+      const petal = d.seed > 0.66 ? '#e8e8f2' : d.seed > 0.33 ? '#e6a8c8' : '#f2d06b';
+      ctx.fillStyle = petal;
+      for (let i = 0; i < 5; i += 1) {
+        const a = (i / 5) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc(sx + Math.cos(a) * 3, sy + Math.sin(a) * 3, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#f2c14e';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+function drawPond(ctx, cam, world, t) {
+  const pond = world.pond;
+  const sx = pond.x - cam.x;
+  const sy = pond.y - cam.y;
+  ctx.fillStyle = '#3f7d8c';
+  ellipse(ctx, sx, sy, pond.rx, pond.ry);
   ctx.fill();
-  ctx.fillStyle = night ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.18)';
-  ctx.beginPath();
-  ctx.ellipse(world.pond.x - 30, world.pond.y - 20, 90, 40, 0, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,255,255,0.10)';
+  ellipse(ctx, sx - pond.rx * 0.25, sy - pond.ry * 0.3, pond.rx * 0.55, pond.ry * 0.4);
   ctx.fill();
-  // Reeds and lily pads on the pond's edge.
-  ctx.strokeStyle = night ? '#2c5a30' : '#3f8f43';
+  ctx.strokeStyle = 'rgba(20,60,40,0.55)';
   ctx.lineWidth = 3;
-  for (const [rx, ry, rh] of [[-150, 60, 26], [-120, 78, 32], [140, -70, 28], [165, -40, 22], [60, 105, 24]]) {
+  ellipse(ctx, sx, sy, pond.rx, pond.ry);
+  ctx.stroke();
+  for (let i = 0; i < 7; i += 1) {
+    const a = (i / 7) * Math.PI * 2 + 0.4;
+    const lx = sx + Math.cos(a) * pond.rx * 0.82;
+    const ly = sy + Math.sin(a) * pond.ry * 0.82;
+    ctx.fillStyle = '#5da24a';
+    ellipse(ctx, lx, ly, 12, 7);
+    ctx.fill();
+  }
+  ctx.strokeStyle = '#4a7c3a';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 5; i += 1) {
+    const rx = sx - pond.rx + 30 + i * 46;
+    const sway = Math.sin(t * 1.4 + i * 1.7) * 3;
     ctx.beginPath();
-    ctx.moveTo(world.pond.x + rx, world.pond.y + ry);
-    ctx.lineTo(world.pond.x + rx + 3, world.pond.y + ry - rh);
+    ctx.moveTo(rx, sy + pond.ry * 0.55);
+    ctx.lineTo(rx + sway, sy + pond.ry * 0.55 - 26);
     ctx.stroke();
   }
-  ctx.fillStyle = night ? '#1f5c2a' : '#2f7a33';
-  for (const [lx, ly] of [[-60, 55], [40, -60], [90, 40]]) {
-    ctx.beginPath();
-    ctx.ellipse(world.pond.x + lx, world.pond.y + ly, 16, 8, 0.4, 0, Math.PI * 2);
-    ctx.fill();
-  }
-  // World border: dark forest edge.
-  ctx.strokeStyle = night ? '#0e1f12' : '#2f5d2a';
-  ctx.lineWidth = 26;
-  ctx.strokeRect(13, 13, WORLD.width - 26, WORLD.height - 26);
-
-  const drawables = [];
-  for (const n of world.nodes) drawables.push({ y: n.y, draw: () => {
-    if (n.kind === 'tree') drawTree(ctx, n, t);
-    else if (n.kind === 'rock') drawRock(ctx, n);
-    else if (n.kind === 'bush') drawBush(ctx, n, t);
-    else drawHerb(ctx, n, t);
-  } });
-  for (const s of world.structures) drawables.push({ y: s.y, draw: () => drawStructure(ctx, s, t) });
-  for (const w of world.wolves) drawables.push({ y: w.y, draw: () => drawWolf(ctx, w, t) });
-  drawables.push({ y: world.player.y, draw: () => drawPlayer(ctx, world.player, t) });
-  drawables.sort((a, b) => a.y - b.y);
-  for (const d of drawables) d.draw();
-
-  // Particles: embers, smoke, fireflies and drifting pollen, each drawn its own way.
-  for (const pt of world.particles) {
-    if (pt.kind === 'smoke') {
-      ctx.globalAlpha = Math.max(0, (pt.life / pt.max) * 0.22);
-      ctx.fillStyle = pt.color;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (pt.kind === 'fly') {
-      const tw = 0.5 + 0.5 * Math.sin(t * 6 + pt.x);
-      ctx.globalAlpha = Math.max(0, (pt.life / pt.max) * tw);
-      ctx.save();
-      ctx.shadowColor = '#d8f79a';
-      ctx.shadowBlur = 8;
-      ctx.fillStyle = pt.color;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    } else if (pt.kind === 'mote') {
-      ctx.globalAlpha = Math.max(0, (pt.life / pt.max) * 0.4);
-      ctx.fillStyle = pt.color;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.globalAlpha = Math.max(0, pt.life / pt.max);
-      ctx.fillStyle = pt.color;
-      ctx.beginPath();
-      ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
-      ctx.fill();
-    }
-  }
-  ctx.globalAlpha = 1;
-
-  // Floating pickup / damage texts rise and fade above the world.
-  ctx.textAlign = 'center';
-  ctx.font = 'bold 14px system-ui, sans-serif';
-  for (const f of world.floaters) {
-    const frac = f.t / f.life;
-    ctx.globalAlpha = Math.max(0, 1 - frac);
-    ctx.strokeStyle = 'rgba(0,0,0,0.7)';
-    ctx.lineWidth = 3;
-    ctx.strokeText(f.text, f.x, f.y - frac * 34);
-    ctx.fillStyle = f.color;
-    ctx.fillText(f.text, f.x, f.y - frac * 34);
-  }
-  ctx.globalAlpha = 1;
-
-  // Night darkness + lights.
-  if (night) {
-    const np = nightProgress(world);
-    const dark = 0.2 + 0.45 * Math.min(1, np * 2);
-    ctx.fillStyle = `rgba(4,8,24,${dark})`;
-    ctx.fillRect(cam.x, cam.y, VIEW.width, VIEW.height);
-    // Stars.
-    ctx.fillStyle = 'rgba(255,255,255,0.8)';
-    for (let i = 0; i < 70; i += 1) {
-      const sx = ((i * 173) % WORLD.width);
-      const sy = ((i * 311) % WORLD.height);
-      if (sx < cam.x - 5 || sx > cam.x + VIEW.width + 5 || sy < cam.y - 5 || sy > cam.y + VIEW.height + 5) continue;
-      const tw = 0.4 + 0.6 * Math.abs(Math.sin(t * 1.5 + i));
-      ctx.globalAlpha = tw * 0.8;
-      ctx.fillRect(sx, sy, 2, 2);
-    }
-    ctx.globalAlpha = 1;
-    // Lantern + fire light (cut holes in the dark with destination-out).
-    // The lantern flickers, and only a lit fire gives light.
-    ctx.save();
-    ctx.globalCompositeOperation = 'destination-out';
-    const flicker = 1 + Math.sin(t * 13) * 0.03 + Math.sin(t * 7.7) * 0.02;
-    const lights = [{ x: world.player.x, y: world.player.y, r: 190 * flicker }];
-    for (const s of world.structures) {
-      if (s.kind === 'campfire' && s.lit) lights.push({ x: s.x, y: s.y, r: CAMPFIRE.lightRadius * (1 + Math.sin(t * 9 + s.x) * 0.03) });
-      if (s.kind === 'pyre') lights.push({ x: s.x, y: s.y, r: 300 });
-    }
-    for (const l of lights) {
-      const grad = ctx.createRadialGradient(l.x, l.y, 10, l.x, l.y, l.r);
-      grad.addColorStop(0, 'rgba(0,0,0,0.95)');
-      grad.addColorStop(0.7, 'rgba(0,0,0,0.55)');
-      grad.addColorStop(1, 'rgba(0,0,0,0)');
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(l.x, l.y, l.r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-    // Warm tint over the lit areas.
-    ctx.save();
-    ctx.globalCompositeOperation = 'lighter';
-    for (const l of lights) {
-      const grad = ctx.createRadialGradient(l.x, l.y, 10, l.x, l.y, l.r);
-      grad.addColorStop(0, 'rgba(255,170,60,0.10)');
-      grad.addColorStop(1, 'rgba(255,170,60,0)');
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(l.x, l.y, l.r, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-    // Re-draw the lit focal points on top of the dark so the fire, the
-    // wanderer and the wolves read clearly in the night frame.
-    for (const s of world.structures) {
-      if (s.kind === 'campfire' && s.lit) drawFlame(ctx, s.x, s.y - 4, t, 1);
-      if (s.kind === 'pyre') drawFlame(ctx, s.x, s.y - 24, t, 1.7);
-    }
-    ctx.save();
-    ctx.globalAlpha = 0.95;
-    for (const w of world.wolves) drawWolf(ctx, w, t);
-    ctx.restore();
-    drawPlayer(ctx, world.player, t);
-  }
 }
 
-function drawHud(ctx, world, t, cam) {
-  const p = world.player;
-  const night = isNight(world);
-  // Top-left: health + hunger.
-  ctx.textAlign = 'left';
-  bar(ctx, 16, 14, 240, 20, p.hp / PLAYER.maxHp, p.hp < 30 ? '#e05252' : '#5ec95e', '♥ HP', `${Math.ceil(p.hp)}`);
-  bar(ctx, 16, 40, 240, 20, p.hunger / PLAYER.maxHunger, '#f2a541', '🍗 Food', `${Math.ceil(p.hunger)}`);
-  // Top-center: day + clock dial.
-  const cx = VIEW.width / 2;
-  ctx.fillStyle = 'rgba(0,0,0,0.55)';
-  roundRect(ctx, cx - 130, 12, 260, 50, 10);
+function drawShadow(ctx, x, y, rx) {
+  ctx.fillStyle = 'rgba(0,0,0,0.22)';
+  ellipse(ctx, x, y, rx, rx * 0.36);
   ctx.fill();
-  ctx.fillStyle = '#fff';
-  ctx.font = 'bold 16px system-ui, sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(`Day ${world.day} — ${night ? '🌙 Night' : '☀️ Day'}`, cx, 30);
-  // Dial.
-  const ct = cycleTime(world);
-  const ang = (ct / CYCLE) * Math.PI * 2 - Math.PI / 2;
-  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(cx, 48, 9, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.strokeStyle = night ? '#9db8ff' : '#ffd97a';
-  ctx.beginPath();
-  ctx.moveTo(cx, 48);
-  ctx.lineTo(cx + Math.cos(ang) * 9, 48 + Math.sin(ang) * 9);
-  ctx.stroke();
-  ctx.fillStyle = night ? '#9db8ff' : '#ffd97a';
-  ctx.beginPath();
-  ctx.arc(cx + Math.cos(ang) * 9, 48 + Math.sin(ang) * 9, 3, 0, Math.PI * 2);
-  ctx.fill();
-  // Top-right: objective.
-  ctx.fillStyle = 'rgba(0,0,0,0.55)';
-  const obj = objectiveText(world);
-  ctx.font = '13px system-ui, sans-serif';
-  const ow = Math.min(360, ctx.measureText(obj).width + 24);
-  roundRect(ctx, VIEW.width - ow - 16, 12, ow, 34, 10);
-  ctx.fill();
-  ctx.fillStyle = '#ffe9a8';
-  ctx.textAlign = 'right';
-  ctx.fillText(obj, VIEW.width - 28, 30);
-  // Wolves warning.
-  if (world.wolves.length > 0) {
-    ctx.fillStyle = '#ff5b4d';
-    ctx.font = 'bold 15px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText(`⚠ ${world.wolves.length} ${world.wolves.length === 1 ? 'wolf' : 'wolves'} nearby!`, cx, 84);
-  }
-  // Off-screen wolves: red edge markers so the camera warns of danger
-  // before it arrives. Each marker points toward its wolf.
-  if (cam) {
-    const pulse = 0.65 + 0.35 * Math.sin(t * 6);
-    for (const w of world.wolves) {
-      const sx = w.x - cam.x;
-      const sy = w.y - cam.y;
-      if (sx > -20 && sx < VIEW.width + 20 && sy > -20 && sy < VIEW.height + 20) continue;
-      const mx = Math.max(28, Math.min(VIEW.width - 28, sx));
-      const my = Math.max(28, Math.min(VIEW.height - 28, sy));
-      const a = Math.atan2(sy - my, sx - mx);
-      ctx.save();
-      ctx.translate(mx, my);
-      ctx.rotate(a);
-      ctx.globalAlpha = pulse;
-      ctx.fillStyle = '#ff5b4d';
+}
+
+function drawTree(ctx, n, sx, sy, t) {
+  drawShadow(ctx, sx, sy + 12, 26);
+  ctx.fillStyle = '#6b4a2b';
+  ctx.fillRect(sx - 5, sy - 26, 10, 30);
+  const sway = Math.sin(t * 0.9 + n.seed * 9) * 2;
+  if (n.treeKind === 'pine') {
+    const greens = ['#2d5a34', '#356b3d', '#3f7a46'];
+    for (let i = 0; i < 3; i += 1) {
+      const w = 44 - i * 10;
+      const y = sy - 18 - i * 20;
+      ctx.fillStyle = greens[i];
       ctx.beginPath();
-      ctx.moveTo(14, 0);
-      ctx.lineTo(-8, -10);
-      ctx.lineTo(-8, 10);
+      ctx.moveTo(sx - w / 2 + sway, y + 16);
+      ctx.lineTo(sx + sway, y - 18);
+      ctx.lineTo(sx + w / 2 + sway, y + 16);
       ctx.closePath();
       ctx.fill();
-      ctx.restore();
-      ctx.globalAlpha = pulse;
-      ctx.fillStyle = '#fff';
-      ctx.font = 'bold 11px system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText('🐺', mx, my - 16);
-      ctx.globalAlpha = 1;
+    }
+  } else if (n.treeKind === 'autumn') {
+    const cols = ['#c96a2e', '#d98a3d', '#b8542e'];
+    for (let i = 0; i < 3; i += 1) {
+      ctx.fillStyle = cols[i];
+      ctx.beginPath();
+      ctx.arc(sx - 16 + i * 16 + sway, sy - 34 - (i % 2) * 10, 17, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    const cols = ['#4a7c3a', '#5a8f47', '#3f6e33'];
+    for (let i = 0; i < 3; i += 1) {
+      ctx.fillStyle = cols[i];
+      ctx.beginPath();
+      ctx.arc(sx - 18 + i * 18 + sway, sy - 36 - (i % 2) * 12, 19, 0, Math.PI * 2);
+      ctx.fill();
     }
   }
-  // Messages.
-  ctx.textAlign = 'left';
-  ctx.font = '13px system-ui, sans-serif';
-  world.messages.forEach((m, i) => {
-    ctx.globalAlpha = Math.max(0.25, 1 - m.t / 6);
-    ctx.fillStyle = 'rgba(0,0,0,0.55)';
-    const w = ctx.measureText(m.text).width + 16;
-    roundRect(ctx, 16, 76 + i * 26, w, 22, 8);
+  if (n.flash > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${Math.min(0.7, n.flash * 2.4)})`;
+    ellipse(ctx, sx + sway, sy - 30, 26, 34);
     ctx.fill();
-    ctx.fillStyle = '#fff';
-    ctx.fillText(m.text, 24, 91 + i * 26);
-  });
-  ctx.globalAlpha = 1;
-  // Bottom: inventory bar.
-  const items = [
-    { icon: '🪵', name: 'Wood', n: p.inv.wood },
-    { icon: '🪨', name: 'Stone', n: p.inv.stone },
-    { icon: '🫐', name: 'Berry', n: p.inv.berry },
-    { icon: '🌿', name: 'Herb', n: p.inv.herb },
-    { icon: '🍖', name: 'Meat', n: p.inv.meat },
-  ];
-  const bw = 96;
-  const bx = (VIEW.width - items.length * (bw + 8)) / 2;
-  const by = VIEW.height - 96;
-  items.forEach((it, i) => {
-    const x = bx + i * (bw + 8);
-    ctx.fillStyle = 'rgba(0,0,0,0.55)';
-    roundRect(ctx, x, by, bw, 46, 10);
-    ctx.fill();
-    ctx.fillStyle = '#fff';
-    ctx.font = '20px system-ui, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText(it.icon, x + 8, by + 29);
-    ctx.font = 'bold 15px system-ui, sans-serif';
-    ctx.fillText(`${it.name} ${it.n}`, x + 36, by + 25);
-  });
-  // Build + eat hints.
-  ctx.fillStyle = 'rgba(0,0,0,0.45)';
-  roundRect(ctx, 16, VIEW.height - 34, 640, 22, 8);
-  ctx.fill();
-  ctx.fillStyle = '#ddd';
-  ctx.font = '12px system-ui, sans-serif';
-  ctx.textAlign = 'left';
-  ctx.fillText('WASD move · E/Space gather & fight · Click: move / gather · 1 campfire · 2 shelter · 3 signal pyre · Q berry · Z herb · X meat · P pause · M sound', 24, VIEW.height - 19);
-  // Sleep prompt.
-  const shelter = world.structures.find((s) => s.kind === 'shelter' && Math.hypot(s.x - p.x, s.y - p.y) < 130);
-  if (shelter && night) {
-    ctx.fillStyle = '#ffe9a8';
-    ctx.font = 'bold 15px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Press E near your shelter to sleep until dawn', cx, VIEW.height - 116);
-  }
-  if (world.paused) {
-    ctx.fillStyle = 'rgba(0,0,0,0.6)';
-    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
-    ctx.fillStyle = '#fff';
-    ctx.font = 'bold 42px system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Paused', cx, VIEW.height / 2);
-    ctx.font = '16px system-ui, sans-serif';
-    ctx.fillText('Press P to continue', cx, VIEW.height / 2 + 34);
   }
 }
 
-function drawTitle(ctx, world, t) {
-  ctx.fillStyle = '#1d3320';
-  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
-  // Decorative trees.
-  for (let i = 0; i < 14; i += 1) {
-    const x = 60 + i * 90 + Math.sin(i * 7) * 20;
-    const y = VIEW.height - 60 - (i % 3) * 26;
-    ctx.fillStyle = '#2f7a33';
-    ctx.beginPath();
-    ctx.arc(x, y - 30, 34, 0, Math.PI * 2);
-    ctx.arc(x - 20, y - 12, 24, 0, Math.PI * 2);
-    ctx.arc(x + 20, y - 12, 24, 0, Math.PI * 2);
+function drawRock(ctx, n, sx, sy) {
+  drawShadow(ctx, sx, sy + 8, 22);
+  ctx.fillStyle = '#8a8f96';
+  ctx.beginPath();
+  const j = n.seed * 10;
+  ctx.moveTo(sx - 20, sy + 8);
+  ctx.lineTo(sx - 14 - j * 0.4, sy - 12);
+  ctx.lineTo(sx + 2, sy - 18 - j * 0.3);
+  ctx.lineTo(sx + 18, sy - 8);
+  ctx.lineTo(sx + 16, sy + 8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  ctx.beginPath();
+  ctx.moveTo(sx - 14 - j * 0.4, sy - 12);
+  ctx.lineTo(sx + 2, sy - 18 - j * 0.3);
+  ctx.lineTo(sx + 8, sy - 4);
+  ctx.lineTo(sx - 6, sy - 2);
+  ctx.closePath();
+  ctx.fill();
+  if (n.flash > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${Math.min(0.7, n.flash * 2.4)})`;
+    ellipse(ctx, sx, sy - 4, 20, 14);
     ctx.fill();
-    ctx.fillStyle = '#5d3f24';
-    ctx.fillRect(x - 5, y - 8, 10, 30);
   }
-  drawFlame(ctx, VIEW.width / 2, VIEW.height - 190, t, 2.2);
-  ctx.fillStyle = '#fff';
-  ctx.textAlign = 'center';
-  ctx.font = 'bold 64px Georgia, serif';
-  ctx.fillText('EMBERWOOD', VIEW.width / 2, 150);
-  ctx.font = 'italic 22px Georgia, serif';
-  ctx.fillStyle = '#ffd97a';
-  ctx.fillText('Survive three nights in the whispering forest', VIEW.width / 2, 190);
-  ctx.fillStyle = '#e8e8e8';
-  ctx.font = '16px system-ui, sans-serif';
-  const lines = [
-    'Gather wood, stone, berries and herbs by day.',
-    'Build a campfire to keep the wolves at bay, a shelter to sleep in,',
-    'and the Signal Pyre (12 wood + 6 stone) to call the rescue boat home.',
-    'A campfire burns wood — feed it (E) when it runs low, or it goes out.',
-    '',
-    'Move: WASD / arrows / click   ·   Gather & fight: E or Space',
-    'Build: 1 campfire · 2 shelter · 3 signal pyre   ·   Eat: Q berry · Z herb · X meat',
-    '',
-    'Click or press Enter to begin',
+}
+
+function drawBush(ctx, n, sx, sy) {
+  drawShadow(ctx, sx, sy + 6, 18);
+  if (n.hp > 0) {
+    ctx.fillStyle = '#3d6e33';
+    ctx.beginPath();
+    ctx.arc(sx - 10, sy - 6, 12, 0, Math.PI * 2);
+    ctx.arc(sx + 10, sy - 6, 12, 0, Math.PI * 2);
+    ctx.arc(sx, sy - 14, 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e5484d';
+    for (let i = 0; i < 5; i += 1) {
+      const a = n.seed * 6 + i * 1.9;
+      ctx.beginPath();
+      ctx.arc(sx + Math.cos(a) * 11, sy - 8 + Math.sin(a) * 7, 3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else {
+    ctx.strokeStyle = '#5a4632';
+    ctx.lineWidth = 2;
+    for (let i = -1; i <= 1; i += 1) {
+      ctx.beginPath();
+      ctx.moveTo(sx + i * 6, sy + 4);
+      ctx.lineTo(sx + i * 10, sy - 12);
+      ctx.stroke();
+    }
+  }
+}
+
+function drawHerb(ctx, n, sx, sy) {
+  ctx.strokeStyle = '#3d6e33';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(sx, sy);
+  ctx.lineTo(sx, sy - 12);
+  ctx.stroke();
+  if (n.hp > 0) {
+    const petal = n.seed > 0.5 ? '#c98ae6' : '#f2f2f2';
+    ctx.fillStyle = petal;
+    for (let i = 0; i < 5; i += 1) {
+      const a = (i / 5) * Math.PI * 2 + n.seed;
+      ctx.beginPath();
+      ctx.arc(sx + Math.cos(a) * 4, sy - 14 + Math.sin(a) * 4, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = '#f2c14e';
+    ctx.beginPath();
+    ctx.arc(sx, sy - 14, 2.4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawNode(ctx, n, cam, t) {
+  const sx = n.x - cam.x;
+  const sy = n.y - cam.y;
+  if (sx < -70 || sx > VIEW.width + 70 || sy < -90 || sy > VIEW.height + 70) return;
+  if (n.kind === 'tree') drawTree(ctx, n, sx, sy, t);
+  else if (n.kind === 'rock') drawRock(ctx, n, sx, sy);
+  else if (n.kind === 'bush') drawBush(ctx, n, sx, sy);
+  else if (n.kind === 'herb') drawHerb(ctx, n, sx, sy);
+}
+
+function drawFlame(ctx, x, y, size, t, phase) {
+  const flick = 1 + Math.sin(t * 13 + phase) * 0.12 + Math.sin(t * 29 + phase * 2) * 0.06;
+  const layers = [
+    { c: '#ffdd55', s: 0.45 },
+    { c: '#ff9a2e', s: 0.75 },
+    { c: '#e5484d', s: 1 },
   ];
-  lines.forEach((line, i) => ctx.fillText(line, VIEW.width / 2, 250 + i * 26));
+  for (const layer of layers) {
+    ctx.fillStyle = layer.c;
+    const s = size * layer.s * flick;
+    ctx.beginPath();
+    ctx.moveTo(x - s * 0.55, y);
+    ctx.quadraticCurveTo(x - s * 0.5, y - s * 1.1, x, y - s * 1.5);
+    ctx.quadraticCurveTo(x + s * 0.5, y - s * 1.1, x + s * 0.55, y);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+function drawStructure(ctx, s, cam, t) {
+  const sx = s.x - cam.x;
+  const sy = s.y - cam.y;
+  if (sx < -160 || sx > VIEW.width + 160 || sy < -160 || sy > VIEW.height + 160) return;
+  if (s.kind === 'campfire') {
+    drawShadow(ctx, sx, sy + 8, 30);
+    ctx.fillStyle = '#7d838c';
+    for (let i = 0; i < 7; i += 1) {
+      const a = (i / 7) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.arc(sx + Math.cos(a) * 22, sy + Math.sin(a) * 12 + 4, 6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = '#6b4a2b';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(sx - 14, sy + 6);
+    ctx.lineTo(sx + 14, sy - 2);
+    ctx.moveTo(sx + 14, sy + 6);
+    ctx.lineTo(sx - 14, sy - 2);
+    ctx.stroke();
+    if (s.lit) drawFlame(ctx, sx, sy - 2, 20, t, s.x * 0.01);
+    else {
+      ctx.strokeStyle = 'rgba(200,200,200,0.5)';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 6);
+      ctx.quadraticCurveTo(sx + 6, sy - 26, sx - 2, sy - 40);
+      ctx.stroke();
+    }
+  } else if (s.kind === 'shelter') {
+    drawShadow(ctx, sx, sy + 8, 34);
+    ctx.fillStyle = '#a9804f';
+    ctx.beginPath();
+    ctx.moveTo(sx - 34, sy + 10);
+    ctx.lineTo(sx, sy - 34);
+    ctx.lineTo(sx + 34, sy + 10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#7d5a33';
+    ctx.beginPath();
+    ctx.moveTo(sx - 12, sy + 10);
+    ctx.lineTo(sx, sy - 14);
+    ctx.lineTo(sx + 12, sy + 10);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#5a4632';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(sx, sy - 34);
+    ctx.lineTo(sx, sy - 44);
+    ctx.stroke();
+  } else if (s.kind === 'pyre') {
+    drawShadow(ctx, sx, sy + 10, 40);
+    ctx.strokeStyle = '#6b4a2b';
+    ctx.lineWidth = 7;
+    for (let i = -2; i <= 2; i += 1) {
+      ctx.beginPath();
+      ctx.moveTo(sx + i * 10, sy + 12);
+      ctx.lineTo(sx - i * 4, sy - 34);
+      ctx.stroke();
+    }
+    drawFlame(ctx, sx, sy - 30, 30, t, s.x * 0.013);
+  }
+}
+
+function drawPlayer(ctx, world, cam, t) {
+  const p = world.player;
+  const sx = p.x - cam.x;
+  const sy = p.y - cam.y;
+  const bob = p.moving ? Math.sin(t * 11) * 1.6 : 0;
+  drawShadow(ctx, sx, sy + 14, 15);
+  const fx = Math.cos(p.facing);
+  const fy = Math.sin(p.facing);
+  ctx.fillStyle = '#2e6b5e';
+  ctx.beginPath();
+  ctx.moveTo(sx - 13, sy + 12 + bob);
+  ctx.quadraticCurveTo(sx - 15, sy - 8 + bob, sx, sy - 12 + bob);
+  ctx.quadraticCurveTo(sx + 15, sy - 8 + bob, sx + 13, sy + 12 + bob);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#245548';
+  ctx.beginPath();
+  ctx.arc(sx + fx * 2, sy - 14 + bob, 10, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#1a1a22';
+  ctx.beginPath();
+  ctx.arc(sx + fx * 4, sy - 13 + bob, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#f2e6c9';
+  ctx.beginPath();
+  ctx.arc(sx + fx * 5 - 2.4, sy - 14 + bob, 1.2, 0, Math.PI * 2);
+  ctx.arc(sx + fx * 5 + 2.4, sy - 14 + bob, 1.2, 0, Math.PI * 2);
+  ctx.fill();
+  const swing = p.swing > 0 ? Math.sin((p.swing / 0.25) * Math.PI) * 1.2 : 0;
+  const ax = sx + fx * 14;
+  const ay = sy + 2 + bob - swing * 8;
+  const aAng = p.facing + (p.swing > 0 ? -0.9 + (0.25 - p.swing) * 6 : 0.5);
+  ctx.strokeStyle = '#7a5a34';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(sx + fx * 8, sy + 4 + bob);
+  ctx.lineTo(ax + Math.cos(aAng) * 14, ay + Math.sin(aAng) * 14);
+  ctx.stroke();
+  ctx.fillStyle = '#b9c0c9';
+  ctx.beginPath();
+  ctx.arc(ax + Math.cos(aAng) * 16, ay + Math.sin(aAng) * 16, 6, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawWolf(ctx, w, cam, t) {
+  const sx = w.x - cam.x;
+  const sy = w.y - cam.y;
+  if (sx < -60 || sx > VIEW.width + 60 || sy < -60 || sy > VIEW.height + 60) return;
+  const legSwing = Math.sin(w.walkPhase) * 4;
+  drawShadow(ctx, sx, sy + 12, 18);
+  ctx.fillStyle = '#3a3f4a';
+  ellipse(ctx, sx, sy, 20, 12);
+  ctx.fill();
+  const hx = sx + Math.cos(w.angle) * 20;
+  const hy = sy + Math.sin(w.angle) * 12;
+  ctx.fillStyle = '#33373f';
+  ctx.beginPath();
+  ctx.moveTo(hx - 6, hy - 6);
+  ctx.lineTo(hx - 9, hy - 16);
+  ctx.lineTo(hx - 1, hy - 9);
+  ctx.moveTo(hx + 6, hy - 6);
+  ctx.lineTo(hx + 9, hy - 16);
+  ctx.lineTo(hx + 1, hy - 9);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(hx, hy, 10, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#2c3038';
+  ctx.beginPath();
+  ctx.ellipse(hx + Math.cos(w.angle) * 8, hy + Math.sin(w.angle) * 5, 6, 4.4, w.angle, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#33373f';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(sx - Math.cos(w.angle) * 18, sy - Math.sin(w.angle) * 10);
+  ctx.lineTo(sx - Math.cos(w.angle) * 30, sy - Math.sin(w.angle) * 10 - 6 + legSwing * 0.4);
+  ctx.stroke();
+  ctx.fillStyle = '#ff3b30';
+  ctx.shadowColor = '#ff3b30';
+  ctx.shadowBlur = 6;
+  const ex = Math.cos(w.angle);
+  const ey = Math.sin(w.angle);
+  ctx.beginPath();
+  ctx.arc(hx + ex * 4 - ey * 3.4, hy + ey * 4 + ex * 3.4, 1.8, 0, Math.PI * 2);
+  ctx.arc(hx + ex * 4 + ey * 3.4, hy + ey * 4 - ex * 3.4, 1.8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  if (w.flash > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${Math.min(0.7, w.flash * 2.4)})`;
+    ellipse(ctx, sx, sy, 20, 12);
+    ctx.fill();
+  }
+}
+
+function drawFloaters(ctx, world, cam) {
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  for (const f of world.floaters) {
+    const a = Math.max(0, f.life / f.maxLife);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x - cam.x, f.y - cam.y);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawParticles(ctx, world, t) {
+  const depth = nightDepth(world);
+  if (depth > 0.15) {
+    ctx.fillStyle = '#ffe27a';
+    for (let i = 0; i < 26; i += 1) {
+      const px = (i * 173.3 + Math.sin(t * 0.7 + i * 2.1) * 26 + 1280) % 1280;
+      const py = (i * 97.7 + Math.cos(t * 0.5 + i * 1.3) * 20 + 720) % 720;
+      ctx.globalAlpha = 0.35 + 0.35 * Math.sin(t * 2.4 + i * 1.9);
+      ctx.beginPath();
+      ctx.arc(px, py, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  } else {
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    for (let i = 0; i < 18; i += 1) {
+      const px = (i * 211.7 + t * 9 + 1280) % 1280;
+      const py = (i * 131.3 + Math.sin(t * 0.6 + i) * 14 + 720) % 720;
+      ctx.beginPath();
+      ctx.arc(px, py, 1.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+}
+
+// The night itself: a dark wash over the world with holes of warm light
+// around the wanderer's lantern and every lit fire.
+function drawLighting(ctx, world, cam, t) {
+  const depth = nightDepth(world);
+  const lc = getLightCanvas();
+  if (!lc) return;
+  const lctx = lc.getContext('2d');
+  if (depth > 0.01) {
+    lctx.clearRect(0, 0, VIEW.width, VIEW.height);
+    lctx.fillStyle = `rgba(7,11,34,${depth})`;
+    lctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    lctx.globalCompositeOperation = 'destination-out';
+    const holes = [];
+    holes.push({ x: world.player.x - cam.x, y: world.player.y - cam.y, r: 200 });
+    for (const s of world.structures) {
+      if (s.kind === 'campfire' && s.lit) holes.push({ x: s.x - cam.x, y: s.y - cam.y, r: CAMPFIRE.lightRadius + 30 });
+      if (s.kind === 'pyre' && s.lit) holes.push({ x: s.x - cam.x, y: s.y - cam.y, r: 340 });
+    }
+    for (const h of holes) {
+      const g = lctx.createRadialGradient(h.x, h.y, h.r * 0.25, h.x, h.y, h.r);
+      g.addColorStop(0, 'rgba(0,0,0,1)');
+      g.addColorStop(0.7, 'rgba(0,0,0,0.85)');
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      lctx.fillStyle = g;
+      lctx.beginPath();
+      lctx.arc(h.x, h.y, h.r, 0, Math.PI * 2);
+      lctx.fill();
+    }
+    lctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(lc, 0, 0);
+  }
+  if (isDuskOrDawn(world)) {
+    ctx.fillStyle = 'rgba(255,140,60,0.10)';
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  }
+}
+
+function drawBar(ctx, x, y, w, h, frac, color, label, valueText) {
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  roundRect(ctx, x, y, w, h, 7);
+  ctx.fill();
+  ctx.fillStyle = color;
+  roundRect(ctx, x + 3, y + 3, Math.max(0, (w - 6) * Math.max(0, Math.min(1, frac))), h - 6, 5);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+  ctx.lineWidth = 1.5;
+  roundRect(ctx, x, y, w, h, 7);
+  ctx.stroke();
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(label, x + 8, y + h / 2 + 5);
+  ctx.textAlign = 'right';
+  ctx.fillText(valueText, x + w - 8, y + h / 2 + 5);
+}
+
+function drawDial(ctx, world) {
+  const cx = VIEW.width - 52;
+  const cy = 52;
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+  ctx.stroke();
+  const ct = world.time % CYCLE;
+  const prog = ct / CYCLE;
+  const ang = -Math.PI / 2 + prog * Math.PI * 2;
+  const night = isNight(world);
+  const ix = cx + Math.cos(ang) * 20;
+  const iy = cy + Math.sin(ang) * 20;
+  ctx.fillStyle = night ? '#e8e8f2' : '#ffd94d';
+  ctx.beginPath();
+  ctx.arc(ix, iy, 9, 0, Math.PI * 2);
+  ctx.fill();
+  if (night) {
+    ctx.fillStyle = 'rgba(7,11,34,0.85)';
+    ctx.beginPath();
+    ctx.arc(ix + 4, iy - 3, 8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 14px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(`Day ${world.day}`, cx, cy + 52);
+  ctx.font = '13px system-ui, sans-serif';
+  ctx.fillStyle = night ? '#cfe0ff' : '#ffe9a8';
+  ctx.fillText(night ? 'Night' : 'Daylight', cx, cy + 70);
+}
+
+// What the E key would do right now, so the player never has to guess.
+function promptFor(world) {
+  const p = world.player;
+  if (world.screen !== SCREEN_PLAY || world.paused) return null;
+  if (isNight(world)) {
+    const shelter = world.structures.find((s) => s.kind === 'shelter' && Math.hypot(s.x - p.x, s.y - p.y) < 130);
+    if (shelter) return '[E] Sleep until dawn  (−25 food, +10 health)';
+  }
+  const fire = world.structures.find((s) => s.kind === 'campfire' && Math.hypot(s.x - p.x, s.y - p.y) < PLAYER.interactRange);
+  if (fire && (!fire.lit || fire.fuel < CAMPFIRE.lowFuel) && p.inv.wood > 0) {
+    return fire.lit ? '[E] Feed the fire  (1 wood, +45s)' : '[E] Relight the fire  (1 wood)';
+  }
+  if (fire && fire.lit && fire.fuel < CAMPFIRE.lowFuel) return 'The fire is burning low!';
+  if (p.hunger < 25) return 'You are starving — eat berries (Q) or meat (X)!';
+  return null;
+}
+
+function drawHUD(ctx, world, t) {
+  const p = world.player;
+  drawBar(ctx, 16, 16, 210, 22, p.hp / PLAYER.maxHp, '#d94f3d', '♥ HP', `${Math.ceil(p.hp)}`);
+  drawBar(ctx, 16, 44, 210, 22, p.hunger / PLAYER.maxHunger, '#e8912d', '🍗 Food', `${Math.ceil(p.hunger)}`);
+  drawDial(ctx, world);
+  if (world.wolves.length > 0) {
+    ctx.globalAlpha = 0.75 + 0.25 * Math.sin(t * 5);
+    ctx.fillStyle = '#ff3b30';
+    ctx.font = 'bold 17px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(`⚠ ${world.wolves.length} ${world.wolves.length === 1 ? 'wolf' : 'wolves'} nearby!`, VIEW.width / 2, 34);
+    ctx.globalAlpha = 1;
+  }
+  const slots = [
+    ['Wood', p.inv.wood],
+    ['Stone', p.inv.stone],
+    ['Berry', p.inv.berry],
+    ['Herb', p.inv.herb],
+    ['Meat', p.inv.meat],
+  ];
+  const slotW = 92;
+  const totalW = slots.length * slotW + (slots.length - 1) * 8;
+  let x = (VIEW.width - totalW) / 2;
+  const y = VIEW.height - 58;
+  for (const [label, count] of slots) {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    roundRect(ctx, x, y, slotW, 44, 8);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.5)';
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, x, y, slotW, 44, 8);
+    ctx.stroke();
+    ctx.fillStyle = '#cfe0c0';
+    ctx.font = 'bold 12px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(label.toUpperCase(), x + slotW / 2, y + 17);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 17px system-ui, sans-serif';
+    ctx.fillText(String(count), x + slotW / 2, y + 37);
+    x += slotW + 8;
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.font = '13px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('1 Campfire (5 wood, 2 stone)    2 Shelter (10 wood, 5 stone)    3 Signal Pyre (12 wood, 6 stone)', VIEW.width / 2, VIEW.height - 66);
+  const prompt = promptFor(world);
+  if (prompt) {
+    ctx.fillStyle = '#ffe9a8';
+    ctx.font = 'bold 15px system-ui, sans-serif';
+    ctx.fillText(prompt, VIEW.width / 2, VIEW.height - 88);
+  }
+  if (world.paused) {
+    ctx.fillStyle = 'rgba(0,0,0,0.55)';
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 34px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Paused', VIEW.width / 2, VIEW.height / 2 - 8);
+    ctx.font = '16px system-ui, sans-serif';
+    ctx.fillText('Press P to resume', VIEW.width / 2, VIEW.height / 2 + 24);
+  }
+}
+
+function drawTitle(ctx, world) {
+  ctx.fillStyle = 'rgba(6,14,8,0.72)';
+  ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffe9a8';
+  ctx.font = 'bold 64px Georgia, serif';
+  ctx.fillText('EMBERWOOD', VIEW.width / 2, 210);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'italic 24px Georgia, serif';
+  ctx.fillText('Survive Three Nights', VIEW.width / 2, 252);
+  ctx.font = '17px system-ui, sans-serif';
+  ctx.fillStyle = '#d8e8d0';
+  ctx.fillText('Lost in the forest. Gather by day, build a fire, and light the Signal Pyre', VIEW.width / 2, 310);
+  ctx.fillText('before the wolves — and the hunger — find you first.', VIEW.width / 2, 336);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 20px system-ui, sans-serif';
+  ctx.fillText('Press Enter to begin', VIEW.width / 2, 410);
+  ctx.font = '15px system-ui, sans-serif';
+  ctx.fillStyle = '#cfe0c0';
+  ctx.fillText('WASD move · E gather / chop / build · 1 campfire · 2 shelter · 3 Signal Pyre', VIEW.width / 2, 462);
+  ctx.fillText('Q eat a berry · Z herb · X meat · P pause · M mute', VIEW.width / 2, 488);
 }
 
 function drawEnd(ctx, world, won) {
-  ctx.fillStyle = won ? 'rgba(20,50,25,0.82)' : 'rgba(30,8,8,0.82)';
+  ctx.fillStyle = won ? 'rgba(10,26,14,0.78)' : 'rgba(20,8,8,0.78)';
   ctx.fillRect(0, 0, VIEW.width, VIEW.height);
-  if (won) drawFlame(ctx, VIEW.width / 2, 130, 1.2, 2.2);
-  ctx.fillStyle = '#fff';
   ctx.textAlign = 'center';
+  ctx.fillStyle = won ? '#ffe9a8' : '#ff8f8f';
   ctx.font = 'bold 52px Georgia, serif';
-  ctx.fillText(won ? 'You survived!' : 'The forest claims you', VIEW.width / 2, 200);
-  ctx.font = '17px system-ui, sans-serif';
-  ctx.fillStyle = '#ffe9a8';
-  const words = world.winReason || world.overReason;
-  const wrapped = wrapText(ctx, words, 760);
-  wrapped.forEach((line, i) => ctx.fillText(line, VIEW.width / 2, 250 + i * 26));
+  ctx.fillText(won ? 'Rescued!' : 'The forest claims you', VIEW.width / 2, 220);
   ctx.fillStyle = '#fff';
-  ctx.font = '16px system-ui, sans-serif';
+  ctx.font = '20px Georgia, serif';
+  ctx.fillText(
+    won
+      ? 'The Signal Pyre burns bright — the rescue boat answers your fire.'
+      : 'Your health reached zero in the Emberwood.',
+    VIEW.width / 2,
+    264,
+  );
   const p = world.player;
-  const stats = `Days survived: ${world.day}   ·   Resources gathered: ${p.gathered}   ·   Wolves slain: ${p.kills}   ·   Built: ${world.stats.built}`;
-  ctx.fillText(stats, VIEW.width / 2, 250 + wrapped.length * 26 + 30);
-  ctx.fillStyle = '#ffd97a';
-  ctx.font = 'bold 18px system-ui, sans-serif';
-  ctx.fillText('Press R to play again', VIEW.width / 2, 250 + wrapped.length * 26 + 70);
-}
-
-function wrapText(ctx, text, maxWidth) {
-  const words = text.split(' ');
-  const lines = [];
-  let line = '';
-  for (const w of words) {
-    const test = line ? `${line} ${w}` : w;
-    if (ctx.measureText(test).width > maxWidth && line) {
-      lines.push(line);
-      line = w;
-    } else line = test;
-  }
-  if (line) lines.push(line);
-  return lines;
+  ctx.font = '17px system-ui, sans-serif';
+  ctx.fillStyle = '#d8e8d0';
+  ctx.fillText(`Days survived: ${world.day}    ·    Resources gathered: ${p.gathered}    ·    Wolves slain: ${p.kills}    ·    Structures built: ${world.structures.length}`, VIEW.width / 2, 330);
+  ctx.fillStyle = '#fff';
+  ctx.font = 'bold 19px system-ui, sans-serif';
+  ctx.fillText('Press R to play again', VIEW.width / 2, 400);
 }
 
 export function render(ctx, world, t) {
+  const cam = cameraFor(world);
   ctx.clearRect(0, 0, VIEW.width, VIEW.height);
-  if (world.screen === SCREEN_TITLE) {
-    drawTitle(ctx, world, t);
-    return;
+  drawGround(ctx, cam, world, t);
+  drawPond(ctx, cam, world, t);
+  const drawables = [];
+  for (const n of world.nodes) {
+    if (n.hp > 0) drawables.push({ y: n.y, draw: () => drawNode(ctx, n, cam, t) });
   }
-  const p = world.player;
-  const cam = {
-    x: Math.max(0, Math.min(WORLD.width - VIEW.width, p.x - VIEW.width / 2)),
-    y: Math.max(0, Math.min(WORLD.height - VIEW.height, p.y - VIEW.height / 2)),
-  };
-  ctx.save();
-  // Screen shake on a wolf bite: a short jolt, decaying in world.shake.
-  const sh = world.shake || 0;
-  const ox = sh > 0 ? (Math.random() - 0.5) * sh : 0;
-  const oy = sh > 0 ? (Math.random() - 0.5) * sh : 0;
-  ctx.translate(-cam.x + ox, -cam.y + oy);
-  drawWorld(ctx, world, cam, t);
-  ctx.restore();
-  drawHud(ctx, world, t, cam);
-  if (world.screen === SCREEN_OVER) drawEnd(ctx, world, false);
-  if (world.screen === SCREEN_WIN) drawEnd(ctx, world, true);
+  for (const s of world.structures) {
+    drawables.push({ y: s.y, draw: () => drawStructure(ctx, s, cam, t) });
+  }
+  for (const w of world.wolves) {
+    drawables.push({ y: w.y, draw: () => drawWolf(ctx, w, cam, t) });
+  }
+  drawables.push({ y: world.player.y, draw: () => drawPlayer(ctx, world, cam, t) });
+  drawables.sort((a, b) => a.y - b.y);
+  for (const d of drawables) d.draw();
+  drawFloaters(ctx, world, cam);
+  drawParticles(ctx, world, t);
+  drawLighting(ctx, world, cam, t);
+  if (world.screen === SCREEN_TITLE) drawTitle(ctx, world);
+  else if (world.screen === SCREEN_WIN) drawEnd(ctx, world, true);
+  else if (world.screen === SCREEN_OVER) drawEnd(ctx, world, false);
+  else if (world.screen === SCREEN_PLAY) drawHUD(ctx, world, t);
 }
